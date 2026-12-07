@@ -1,0 +1,71 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 1.0.0; tag will be v<version>)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine version and tag
+        id: meta
+        run: |
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            $ver = '${{ inputs.version }}'.Trim().TrimStart('v')
+            $tag = "v$ver"
+          } else {
+            $tag = $env:GITHUB_REF_NAME
+            $ver = $tag.TrimStart('v')
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag"     | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Tag: $tag / Version: $ver"
+
+      - name: Build Release (x64)
+        run: |
+          cmd /c build.cmd
+          if ($LASTEXITCODE -ne 0) { throw "build.cmd failed with exit code $LASTEXITCODE" }
+          if (-not (Test-Path 'bin\Release\FileSumR.exe')) { throw 'bin\Release\FileSumR.exe was not produced' }
+
+      - name: Package release assets
+        run: |
+          $ver = '${{ steps.meta.outputs.version }}'
+          New-Item -ItemType Directory -Force 'dist\stage' | Out-Null
+          Copy-Item 'bin\Release\FileSumR.exe' 'dist\stage\'
+          Copy-Item 'README.md' 'dist\stage\'
+          Copy-Item 'bin\Release\FileSumR.exe' 'dist\FileSumR.exe'
+          Compress-Archive -Path 'dist\stage\*' -DestinationPath "dist\FileSumR-$ver-win64.zip" -Force
+          Get-ChildItem dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = '${{ steps.meta.outputs.tag }}'
+          $files = @(
+            (Resolve-Path 'dist\FileSumR.exe').Path
+          ) + (Get-ChildItem -Path 'dist\FileSumR-*-win64.zip' | Select-Object -ExpandProperty FullName)
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @files --clobber
+          } else {
+            gh release create $tag @files --target $env:GITHUB_SHA --title $tag --generate-notes
+          }
